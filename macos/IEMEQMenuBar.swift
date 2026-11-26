@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ("neutral", "Neutral (JM-1)", "Natural mids, gentler ear gain"),
         ("sub", "Stock + Sub-Bass", "Stock + 55 Hz shelf"),
         ("full", "Full / Instrumental", "Smooth vocals, richer body & instrumentals"),
+        ("jpop", "J-Pop / Fast & Clear", "Clean mids & separation for dense tracks"),
     ]
 
     private var headphonesWerePresent = false

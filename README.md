@@ -14,6 +14,7 @@ Includes both **EasyEffects JSON** presets (Linux) and **Equalizer APO / AutoEQ 
 | **AFUL Performer 5+2 - Neutral** | JM-1 / Neutral-leaning | More natural lower-mids and a gentler `3 kHz` ear-gain boost than Harman. |
 | **AFUL Performer 5+2 - Stock Sub** | Stock + Sub-Bass Shelf | Pure stock Performer 5+2 tuning with a `+2.5 dB` `55 Hz` low shelf. |
 | **AFUL Performer 5+2 - Full** | Full / Instrumental | Sub-bass + `180 Hz` body with `3.2 / 5.8 / 9.5 kHz` smoothing for less vocal harshness. |
+| **AFUL Performer 5+2 - J-Pop** | J-Pop / Fast & Clear | Clears `175 Hz` mid-bass mud and restores `2.85 kHz` articulation for dense tracks without harshness. |
 
 ## Linux (EasyEffects + `iem-eq`)
 
@@ -35,6 +36,7 @@ iem-eq warm      # Warm & relaxed
 iem-eq neutral   # JM-1 / Neutral-leaning
 iem-eq sub       # Stock + 55 Hz sub-bass shelf
 iem-eq full      # Full / Instrumental (smooth vocals)
+iem-eq jpop      # J-Pop / Fast & Clear (dense tracks)
 iem-eq toggle    # Toggle EasyEffects bypass
 ```
 

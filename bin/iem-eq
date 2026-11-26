@@ -8,6 +8,7 @@ declare -A PRESETS=(
     [neutral]="AFUL Performer 5+2 - Neutral"
     [sub]="AFUL Performer 5+2 - Stock Sub"
     [full]="AFUL Performer 5+2 - Full"
+    [jpop]="AFUL Performer 5+2 - J-Pop"
 )
 
 usage() {
@@ -21,6 +22,7 @@ Presets:
   neutral   JM-1 / Neutral-leaning (natural mids, gentler ear gain)
   sub       Stock Performer 5+2 + mild 55 Hz sub-bass shelf
   full      Full / Instrumental (sub-bass + body, smooth vocals)
+  jpop      J-Pop / Fast & Clear (de-congested mids, clear separation)
 
 Controls:
   status    Show active preset & bypass state
@@ -34,7 +36,7 @@ EOF
 cmd="${1:-status}"
 
 case "$cmd" in
-    harman|bass|warm|neutral|sub|full)
+    harman|bass|warm|neutral|sub|full|jpop)
         preset="${PRESETS[$cmd]}"
         easyeffects -b 2 >/dev/null
         easyeffects -l "$preset"
@@ -58,7 +60,7 @@ case "$cmd" in
         fi
         ;;
     echo)
-        for key in harman bass warm neutral sub full; do
+        for key in harman bass warm neutral sub full jpop; do
             printf 'easyeffects -l "%s"   # %s\n' "${PRESETS[$key]}" "$key"
         done
         echo 'easyeffects --bypass-toggle        # toggle bypass'

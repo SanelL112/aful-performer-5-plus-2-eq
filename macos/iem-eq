@@ -21,6 +21,7 @@ preset_label() {
         neutral) echo "AFUL Performer 5+2 - Neutral" ;;
         sub)     echo "AFUL Performer 5+2 - Stock Sub" ;;
         full)    echo "AFUL Performer 5+2 - Full / Instrumental" ;;
+        jpop)    echo "AFUL Performer 5+2 - J-Pop" ;;
         *)       return 1 ;;
     esac
 }
@@ -36,6 +37,7 @@ Presets:
   neutral   JM-1 / Neutral-leaning (natural mids, gentler ear gain)
   sub       Stock Performer 5+2 + mild 55 Hz sub-bass shelf
   full      Full / Instrumental (smooth vocals, richer body & air)
+  jpop      J-Pop / Fast & Clear (de-congested mids, clear separation)
 
 Controls:
   status    Show active preset, CamillaDSP state, and output device
@@ -122,7 +124,7 @@ set_output_direct() {
 cmd="${1:-status}"
 
 case "$cmd" in
-    harman|bass|warm|neutral|sub|full)
+    harman|bass|warm|neutral|sub|full|jpop)
         label="$(preset_label "$cmd")"
         cp "$PRESETS_DIR/$cmd.yml" "$ACTIVE_CFG"
         echo "$cmd" > "$STATE_FILE"
@@ -155,7 +157,7 @@ case "$cmd" in
         fi
         ;;
     echo)
-        for key in harman bass warm neutral sub full; do
+        for key in harman bass warm neutral sub full jpop; do
             printf 'iem-eq %-7s  # %s\n' "$key" "$(preset_label "$key")"
         done
         echo 'iem-eq toggle   # toggle EQ bypass'

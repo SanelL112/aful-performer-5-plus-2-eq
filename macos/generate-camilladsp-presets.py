@@ -19,6 +19,7 @@ MAPPING = {
     "neutral": "AFUL Performer 5+2 - Neutral.json",
     "sub": "AFUL Performer 5+2 - Stock Sub.json",
     "full": "AFUL Performer 5+2 - Full.json",
+    "jpop": "AFUL Performer 5+2 - J-Pop.json",
 }
 
 
