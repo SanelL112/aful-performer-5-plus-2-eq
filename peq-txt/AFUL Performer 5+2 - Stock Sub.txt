@@ -1,0 +1,2 @@
+Preamp: -3.0 dB
+Filter 1: ON LSC Fc 55 Hz Gain 2.5 dB Q 0.65

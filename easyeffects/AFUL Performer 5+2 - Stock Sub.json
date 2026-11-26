@@ -1,0 +1,25 @@
+{
+    "output": {
+        "blocklist": [],
+        "equalizer#0": {
+            "balance": 0.0,
+            "bypass": false,
+            "input-gain": -3.0,
+            "mode": "IIR",
+            "num-bands": 1,
+            "output-gain": 0.0,
+            "pitch-left": 0.0,
+            "pitch-right": 0.0,
+            "split-channels": false,
+            "left": {
+                "band0": { "frequency": 55.0, "gain": 2.5, "mode": "RLC (BT)", "mute": false, "q": 0.65, "slope": "x1", "solo": false, "type": "Low Shelf", "width": 4.0 }
+            },
+            "right": {
+                "band0": { "frequency": 55.0, "gain": 2.5, "mode": "RLC (BT)", "mute": false, "q": 0.65, "slope": "x1", "solo": false, "type": "Low Shelf", "width": 4.0 }
+            }
+        },
+        "plugins_order": [
+            "equalizer#0"
+        ]
+    }
+}

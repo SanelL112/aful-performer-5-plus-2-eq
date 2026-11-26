@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+declare -A PRESETS=(
+    [harman]="AFUL Performer 5+2"
+    [bass]="AFUL Performer 5+2 - Bass"
+    [warm]="AFUL Performer 5+2 - Warm"
+    [neutral]="AFUL Performer 5+2 - Neutral"
+    [sub]="AFUL Performer 5+2 - Stock Sub"
+)
+
+usage() {
+    cat <<'EOF'
+Usage: iem-eq <command>
+
+Presets:
+  harman    Harman IE 2019 target (balanced reference, default)
+  bass      Harman + sub-bass/mid-bass boost (EDM / hip-hop)
+  warm      Warm & relaxed (tames 3-10 kHz micro-planar brightness)
+  neutral   JM-1 / Neutral-leaning (natural mids, gentler ear gain)
+  sub       Stock Performer 5+2 + mild 55 Hz sub-bass shelf
+
+Controls:
+  status    Show active preset & bypass state
+  on        Enable EasyEffects processing (bypass off)
+  off       Bypass EasyEffects processing (raw stock sound)
+  toggle    Toggle EasyEffects bypass
+  echo      Print raw easyeffects commands for scripting/keybinds
+EOF
+}
+
+cmd="${1:-status}"
+
+case "$cmd" in
+    harman|bass|warm|neutral|sub)
+        preset="${PRESETS[$cmd]}"
+        easyeffects -b 2 >/dev/null
+        easyeffects -l "$preset"
+        echo "Switched EasyEffects preset -> $preset"
+        ;;
+    on)
+        easyeffects -b 2
+        echo "EasyEffects enabled"
+        ;;
+    off)
+        easyeffects -b 1
+        echo "EasyEffects bypassed (stock IEM sound)"
+        ;;
+    toggle)
+        easyeffects --bypass-toggle
+        state="$(easyeffects -b 3)"
+        if [[ "$state" == "1" ]]; then
+            echo "EasyEffects bypassed (stock IEM sound)"
+        else
+            echo "EasyEffects enabled"
+        fi
+        ;;
+    echo)
+        for key in harman bass warm neutral sub; do
+            printf 'easyeffects -l "%s"   # %s\n' "${PRESETS[$key]}" "$key"
+        done
+        echo 'easyeffects --bypass-toggle        # toggle bypass'
+        ;;
+    status)
+        easyeffects -s
+        state="$(easyeffects -b 3)"
+        echo "bypass: $([[ "$state" == "1" ]] && echo "on (stock)" || echo "off (active)")"
+        echo ""
+        usage
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $cmd" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
