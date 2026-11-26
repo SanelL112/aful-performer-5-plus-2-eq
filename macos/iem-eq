@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="$HOME/.config/camilladsp"
+PRESETS_DIR="$CONFIG_DIR/presets"
+ACTIVE_CFG="$CONFIG_DIR/active.yml"
+STATE_FILE="$CONFIG_DIR/current_preset"
+PLIST="$HOME/Library/LaunchAgents/com.aful.iem-eq.plist"
+SERVICE="gui/$(id -u)/com.aful.iem-eq"
+VIRTUAL_DEV="AFUL Performer 5+2 EQ"
+HEADPHONES_DEV="External Headphones"
+SPEAKERS_DEV="MacBook Pro Speakers"
+
+SWITCH_AUDIO="$(command -v SwitchAudioSource || echo /opt/homebrew/bin/SwitchAudioSource)"
+
+preset_label() {
+    case "$1" in
+        harman)  echo "AFUL Performer 5+2 - Harman" ;;
+        bass)    echo "AFUL Performer 5+2 - Bass" ;;
+        warm)    echo "AFUL Performer 5+2 - Warm" ;;
+        neutral) echo "AFUL Performer 5+2 - Neutral" ;;
+        sub)     echo "AFUL Performer 5+2 - Stock Sub" ;;
+        full)    echo "AFUL Performer 5+2 - Full / Instrumental" ;;
+        *)       return 1 ;;
+    esac
+}
+
+usage() {
+    cat <<'EOF'
+Usage: iem-eq <command>
+
+Presets:
+  harman    Harman IE 2019 target (balanced reference, default)
+  bass      Harman + sub-bass/mid-bass boost (EDM / hip-hop)
+  warm      Warm & relaxed (tames 3-10 kHz micro-planar brightness)
+  neutral   JM-1 / Neutral-leaning (natural mids, gentler ear gain)
+  sub       Stock Performer 5+2 + mild 55 Hz sub-bass shelf
+  full      Full / Instrumental (smooth vocals, richer body & air)
+
+Controls:
+  status    Show active preset, CamillaDSP state, and output device
+  on        Enable CamillaDSP EQ (routes output via AFUL Performer 5+2 EQ)
+  off       Bypass EQ (routes output directly to External Headphones)
+  toggle    Toggle EQ on/off
+  echo      Print raw commands for scripting/keybinds
+EOF
+}
+
+is_running() {
+    pgrep -x camilladsp >/dev/null 2>&1
+}
+
+ws_reload() {
+    python3 - <<'PY' >/dev/null 2>&1
+import base64, os, socket, struct
+
+s = socket.create_connection(("127.0.0.1", 1234), timeout=0.5)
+key = base64.b64encode(os.urandom(16)).decode()
+req = (
+    "GET / HTTP/1.1\r\n"
+    "Host: 127.0.0.1:1234\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    f"Sec-WebSocket-Key: {key}\r\n"
+    "Sec-WebSocket-Version: 13\r\n\r\n"
+)
+s.sendall(req.encode())
+resp = s.recv(4096)
+if b"101" not in resp.splitlines()[0]:
+    raise SystemExit(1)
+
+payload = b'"Reload"'
+mask = os.urandom(4)
+masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+frame = bytes([0x81, 0x80 | len(payload)]) + mask + masked
+s.sendall(frame)
+reply = s.recv(4096)
+close_mask = os.urandom(4)
+s.sendall(bytes([0x88, 0x80]) + close_mask)
+s.close()
+if b"Ok" not in reply:
+    raise SystemExit(1)
+PY
+}
+
+start_dsp() {
+    if [[ ! -f "$ACTIVE_CFG" ]]; then
+        cp "$PRESETS_DIR/harman.yml" "$ACTIVE_CFG"
+        echo "harman" > "$STATE_FILE"
+    fi
+    if is_running && ws_reload; then
+        return 0
+    fi
+    if launchctl print "$SERVICE" >/dev/null 2>&1; then
+        launchctl kickstart -k "$SERVICE"
+    else
+        launchctl bootstrap "gui/$(id -u)" "$PLIST"
+    fi
+}
+
+stop_dsp() {
+    if launchctl print "$SERVICE" >/dev/null 2>&1; then
+        launchctl bootout "$SERVICE" >/dev/null 2>&1 || true
+    fi
+    pkill -x camilladsp >/dev/null 2>&1 || true
+}
+
+set_output_virtual() {
+    if [[ "$("$SWITCH_AUDIO" -c)" != "$VIRTUAL_DEV" ]]; then
+        "$SWITCH_AUDIO" -s "$VIRTUAL_DEV" >/dev/null
+    fi
+}
+
+set_output_direct() {
+    if "$SWITCH_AUDIO" -a -t output | grep -Fxq "$HEADPHONES_DEV"; then
+        "$SWITCH_AUDIO" -s "$HEADPHONES_DEV" >/dev/null
+    else
+        "$SWITCH_AUDIO" -s "$SPEAKERS_DEV" >/dev/null
+    fi
+}
+
+cmd="${1:-status}"
+
+case "$cmd" in
+    harman|bass|warm|neutral|sub|full)
+        label="$(preset_label "$cmd")"
+        cp "$PRESETS_DIR/$cmd.yml" "$ACTIVE_CFG"
+        echo "$cmd" > "$STATE_FILE"
+        start_dsp
+        set_output_virtual
+        echo "Switched EQ preset -> $label (output: $VIRTUAL_DEV -> BlackHole 2ch -> $HEADPHONES_DEV)"
+        ;;
+    on)
+        start_dsp
+        set_output_virtual
+        active="$(cat "$STATE_FILE" 2>/dev/null || echo harman)"
+        echo "EQ enabled ($(preset_label "$active"))"
+        ;;
+    off)
+        set_output_direct
+        stop_dsp
+        echo "EQ bypassed (direct output: $("$SWITCH_AUDIO" -c))"
+        ;;
+    toggle)
+        current_out="$("$SWITCH_AUDIO" -c)"
+        if [[ "$current_out" == "$VIRTUAL_DEV" ]] && is_running; then
+            set_output_direct
+            stop_dsp
+            echo "EQ bypassed (direct output: $("$SWITCH_AUDIO" -c))"
+        else
+            start_dsp
+            set_output_virtual
+            active="$(cat "$STATE_FILE" 2>/dev/null || echo harman)"
+            echo "EQ enabled ($(preset_label "$active"))"
+        fi
+        ;;
+    echo)
+        for key in harman bass warm neutral sub full; do
+            printf 'iem-eq %-7s  # %s\n' "$key" "$(preset_label "$key")"
+        done
+        echo 'iem-eq toggle   # toggle EQ bypass'
+        ;;
+    status)
+        active="$(cat "$STATE_FILE" 2>/dev/null || echo "none")"
+        current_out="$("$SWITCH_AUDIO" -c)"
+        if is_running; then
+            dsp_state="running"
+        else
+            dsp_state="stopped"
+        fi
+        echo "preset: ${active} ($(preset_label "$active" 2>/dev/null || echo unknown))"
+        echo "camilladsp: $dsp_state"
+        echo "output: $current_out"
+        echo ""
+        usage
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $cmd" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

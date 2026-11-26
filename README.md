@@ -13,6 +13,7 @@ Includes both **EasyEffects JSON** presets (Linux) and **Equalizer APO / AutoEQ 
 | **AFUL Performer 5+2 - Warm** | Warm / Anti-Fatigue | Preserves stock character while gently taming `3–10 kHz` micro-planar brightness. |
 | **AFUL Performer 5+2 - Neutral** | JM-1 / Neutral-leaning | More natural lower-mids and a gentler `3 kHz` ear-gain boost than Harman. |
 | **AFUL Performer 5+2 - Stock Sub** | Stock + Sub-Bass Shelf | Pure stock Performer 5+2 tuning with a `+2.5 dB` `55 Hz` low shelf. |
+| **AFUL Performer 5+2 - Full** | Full / Instrumental | Sub-bass + `180 Hz` body with `3.2 / 5.8 / 9.5 kHz` smoothing for less vocal harshness. |
 
 ## Linux (EasyEffects + `iem-eq`)
 
@@ -33,10 +34,26 @@ iem-eq bass      # Harman + Bass Boost
 iem-eq warm      # Warm & relaxed
 iem-eq neutral   # JM-1 / Neutral-leaning
 iem-eq sub       # Stock + 55 Hz sub-bass shelf
+iem-eq full      # Full / Instrumental (smooth vocals)
 iem-eq toggle    # Toggle EasyEffects bypass
 ```
 
-## macOS (`peq-txt/`)
+## macOS (`macos/` & `peq-txt/`)
+
+### Automated setup (CamillaDSP + ProxyAudioDevice + `IEM EQ.app` menu bar switcher)
+
+Free, system-wide EQ with native macOS keyboard volume control, auto-pause when switching to AirPods/Speakers, and instant WebSocket preset hot-reloading:
+
+```bash
+chmod +x macos/install.sh && ./macos/install.sh
+```
+
+Includes:
+- **`IEM EQ.app`** menu bar switcher (`🎧` icon) with auto-enable on headphone plug-in and safe hardware volume handoff.
+- **`iem-eq`** CLI (`iem-eq harman|bass|warm|neutral|sub|full|on|off|toggle|status`).
+- Exact EasyEffects `LSP RLC (BT)` biquad conversion via `macos/generate-camilladsp-presets.py`.
+
+### Manual import (`peq-txt/`)
 
 The files in `peq-txt/` use standard Parametric EQ (`Preamp` + `Filter` `LSC`/`PK`/`HSC`) format:
 

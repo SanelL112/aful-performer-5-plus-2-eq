@@ -1,0 +1,33 @@
+{
+    "output": {
+        "blocklist": [],
+        "equalizer#0": {
+            "balance": 0.0,
+            "bypass": false,
+            "input-gain": -3.5,
+            "mode": "IIR",
+            "num-bands": 5,
+            "output-gain": 0.0,
+            "pitch-left": 0.0,
+            "pitch-right": 0.0,
+            "split-channels": false,
+            "left": {
+                "band0": { "frequency": 60.0, "gain": 2.5, "mode": "RLC (BT)", "mute": false, "q": 0.65, "slope": "x1", "solo": false, "type": "Low Shelf", "width": 4.0 },
+                "band1": { "frequency": 180.0, "gain": 1.2, "mode": "RLC (BT)", "mute": false, "q": 0.85, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band2": { "frequency": 3200.0, "gain": -3.2, "mode": "RLC (BT)", "mute": false, "q": 1.15, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band3": { "frequency": 5800.0, "gain": -3.0, "mode": "RLC (BT)", "mute": false, "q": 1.80, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band4": { "frequency": 9500.0, "gain": -2.5, "mode": "RLC (BT)", "mute": false, "q": 0.70, "slope": "x1", "solo": false, "type": "High Shelf", "width": 4.0 }
+            },
+            "right": {
+                "band0": { "frequency": 60.0, "gain": 2.5, "mode": "RLC (BT)", "mute": false, "q": 0.65, "slope": "x1", "solo": false, "type": "Low Shelf", "width": 4.0 },
+                "band1": { "frequency": 180.0, "gain": 1.2, "mode": "RLC (BT)", "mute": false, "q": 0.85, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band2": { "frequency": 3200.0, "gain": -3.2, "mode": "RLC (BT)", "mute": false, "q": 1.15, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band3": { "frequency": 5800.0, "gain": -3.0, "mode": "RLC (BT)", "mute": false, "q": 1.80, "slope": "x1", "solo": false, "type": "Bell", "width": 4.0 },
+                "band4": { "frequency": 9500.0, "gain": -2.5, "mode": "RLC (BT)", "mute": false, "q": 0.70, "slope": "x1", "solo": false, "type": "High Shelf", "width": 4.0 }
+            }
+        },
+        "plugins_order": [
+            "equalizer#0"
+        ]
+    }
+}
