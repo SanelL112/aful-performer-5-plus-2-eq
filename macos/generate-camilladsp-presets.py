@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate CamillaDSP YAML presets from EasyEffects JSON using exact LSP RLC (BT) biquads."""
 
+import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 
@@ -58,7 +60,31 @@ def lsp_rlc_bt_shelf(kind, f0, gain_db, q):
     return lsp_bt_bilinear(f0, t, b)
 
 
+def detect_playback_device():
+    """Pick 'External Headphones' on native Macs or 'Built-in Output' on Hackintosh/unified AppleHDA."""
+    candidates = [
+        shutil.which("SwitchAudioSource"),
+        "/opt/homebrew/bin/SwitchAudioSource",
+        "/usr/local/bin/SwitchAudioSource",
+    ]
+    switch_bin = next((p for p in candidates if p and os.path.exists(p)), None)
+    if switch_bin:
+        res = subprocess.run([switch_bin, "-a", "-t", "output"], capture_output=True, text=True)
+        if res.returncode == 0:
+            devs = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+            if "External Headphones" in devs or "MacBook Pro Speakers" in devs:
+                return "External Headphones"
+            if "Built-in Output" in devs:
+                return "Built-in Output"
+    return "External Headphones"
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", help="Override CamillaDSP CoreAudio playback device name")
+    args = parser.parse_args()
+
+    playback_device = args.device or detect_playback_device()
     os.makedirs(OUT_DIR, exist_ok=True)
     camilla = os.path.expanduser("~/.local/bin/camilladsp")
     if not os.path.exists(camilla):
@@ -86,7 +112,7 @@ def main():
             "  playback:",
             "    type: CoreAudio",
             "    channels: 2",
-            '    device: "External Headphones"',
+            f'    device: "{playback_device}"',
             "",
             "filters:",
             "  preamp:",

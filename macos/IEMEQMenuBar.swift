@@ -9,6 +9,14 @@ struct AudioOutDevice {
     let uid: String
 }
 
+struct HeadphoneContext {
+    let targetDevice: AudioOutDevice?
+    let fallbackDevice: AudioOutDevice?
+    let headphonesConnected: Bool
+    let isUnifiedBuiltIn: Bool
+    let builtInDevice: AudioOutDevice?
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let iemEqPath = NSHomeDirectory() + "/.local/bin/iem-eq"
@@ -16,9 +24,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let proxyDeviceName = "AFUL Performer 5+2 EQ"
     private let blackHoleName = "BlackHole 2ch"
     private let headphonesName = "External Headphones"
+    private let speakersName = "MacBook Pro Speakers"
+    private let builtInOutputName = "Built-in Output"
+    private let internalSpeakersSourceCode: UInt32 = 0x6973706B // 'ispk'
+
     private let autoEnableKey = "autoEnableOnHeadphonesPlug"
     private let eqManagedVolumeKey = "eqManagedHeadphoneVolume"
     private let lastSafeVolumeKey = "lastSafeHeadphoneVolume"
+    private let tameAlertVolumeKey = "tameAlertVolumeWhenEQActive"
+    private let didTameAlertVolumeKey = "didTameAlertVolume"
+    private let savedAlertVolumeKey = "savedPreEQAlertVolume"
+    private let safeCeilingKey = "iemSafeHardwareCeiling"
+    private let ignoreJackSenseKey = "ignoreBuiltInJackDetection"
+    private let lastSpeakerVolumeKey = "lastSpeakerVolume"
+    private let lastSpeakerMutedKey = "lastSpeakerMuted"
 
     private let presets: [(key: String, title: String, subtitle: String)] = [
         ("harman", "Harman (Reference)", "Harman IE 2019 balanced target"),
@@ -30,15 +49,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ("jpop", "J-Pop / Fast & Clear", "Clean mids & separation for dense tracks"),
     ]
 
+    private let alertQueue = DispatchQueue(label: "com.aful.iem-eq.alertvol")
     private var headphonesWerePresent = false
     private var isUpdatingInternally = false
     private var eqActiveState = false
+    private var monitoredBuiltInID: AudioDeviceID?
+
+    private static let builtInDataSourceListener: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let clientData else { return noErr }
+        let delegate = Unmanaged<AppDelegate>.fromOpaque(clientData).takeUnretainedValue()
+        DispatchQueue.main.async {
+            delegate.handleBuiltInDataSourceChanged()
+        }
+        return noErr
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [
             autoEnableKey: true,
             eqManagedVolumeKey: false,
             lastSafeVolumeKey: Float(0.25),
+            tameAlertVolumeKey: true,
+            didTameAlertVolumeKey: false,
+            savedAlertVolumeKey: 100,
+            safeCeilingKey: false,
+            ignoreJackSenseKey: false,
         ])
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -46,15 +81,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        headphonesWerePresent = hasOutputDevice(named: headphonesName)
+        let ctx = resolveHeadphoneContext()
+        headphonesWerePresent = ctx.headphonesConnected
         eqActiveState = UserDefaults.standard.bool(forKey: eqManagedVolumeKey)
+        cacheSpeakerStateIfNeeded(ctx)
+
         installCoreAudioListeners()
+        refreshBuiltInDataSourceListener(ctx.builtInDevice?.id)
         syncDSPWithCurrentOutput()
         updateStatusIcon()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        restoreHeadphoneVolumeIfNeeded()
+        restoreAlertVolumeIfNeeded(sync: true)
+        restoreHeadphoneVolumeIfNeeded(unplugged: false)
+        if let currentOut = currentDefaultOutputDevice(),
+           currentOut.name == proxyDeviceName,
+           let fallback = resolveHeadphoneContext().fallbackDevice ?? resolveHeadphoneContext().targetDevice {
+            setDefaultOutputAndSystemDevice(fallback.id)
+        }
         if isCamillaRunning() {
             stopCamillaSync()
         }
@@ -75,6 +120,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return s as String
         }
         return nil
+    }
+
+    private func getUInt32Property(
+        _ obj: AudioObjectID,
+        _ selector: AudioObjectPropertySelector,
+        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        _ element: UInt32 = kAudioObjectPropertyElementMain
+    ) -> UInt32? {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        guard AudioObjectHasProperty(obj, &addr) else { return nil }
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &val) == noErr ? val : nil
+    }
+
+    private func setUInt32Property(
+        _ obj: AudioObjectID,
+        _ selector: AudioObjectPropertySelector,
+        _ value: UInt32,
+        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        _ element: UInt32 = kAudioObjectPropertyElementMain
+    ) -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        var settable: DarwinBoolean = false
+        guard AudioObjectHasProperty(obj, &addr),
+              AudioObjectIsPropertySettable(obj, &addr, &settable) == noErr,
+              settable.boolValue
+        else { return false }
+        var v = value
+        return AudioObjectSetPropertyData(obj, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &v) == noErr
     }
 
     private func hasOutputStreams(_ devID: AudioDeviceID) -> Bool {
@@ -121,9 +196,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func currentDefaultOutputDevice() -> AudioOutDevice? {
+    private func outputDevice(named name: String, in devices: [AudioOutDevice]? = nil) -> AudioOutDevice? {
+        (devices ?? listOutputDevices()).first { $0.name == name }
+    }
+
+    private func resolveHeadphoneContext() -> HeadphoneContext {
+        let devices = listOutputDevices()
+        let externalHP = outputDevice(named: headphonesName, in: devices)
+        let macSpeakers = outputDevice(named: speakersName, in: devices)
+        let builtIn = outputDevice(named: builtInOutputName, in: devices)
+
+        if let hp = externalHP {
+            return HeadphoneContext(
+                targetDevice: hp,
+                fallbackDevice: macSpeakers ?? hp,
+                headphonesConnected: true,
+                isUnifiedBuiltIn: false,
+                builtInDevice: builtIn
+            )
+        }
+
+        if let builtIn {
+            let src = getUInt32Property(builtIn.id, kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput)
+            let ignoreJack = UserDefaults.standard.bool(forKey: ignoreJackSenseKey)
+            let jackActive = (src == nil) || (src != internalSpeakersSourceCode)
+            return HeadphoneContext(
+                targetDevice: builtIn,
+                fallbackDevice: builtIn,
+                headphonesConnected: jackActive || ignoreJack,
+                isUnifiedBuiltIn: true,
+                builtInDevice: builtIn
+            )
+        }
+
+        let fallback = devices.first { $0.name != proxyDeviceName && $0.name != blackHoleName }
+        return HeadphoneContext(
+            targetDevice: nil,
+            fallbackDevice: fallback,
+            headphonesConnected: false,
+            isUnifiedBuiltIn: false,
+            builtInDevice: nil
+        )
+    }
+
+    private func defaultDevice(for selector: AudioObjectPropertySelector) -> AudioOutDevice? {
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -137,9 +255,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return AudioOutDevice(id: devID, name: name, uid: uid)
     }
 
-    private func setDefaultOutputDevice(_ devID: AudioDeviceID) {
+    private func currentDefaultOutputDevice() -> AudioOutDevice? {
+        defaultDevice(for: kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    private func currentDefaultSystemOutputDevice() -> AudioOutDevice? {
+        defaultDevice(for: kAudioHardwarePropertyDefaultSystemOutputDevice)
+    }
+
+    private func setDefaultDevice(_ devID: AudioDeviceID, selector: AudioObjectPropertySelector) {
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -152,6 +278,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UInt32(MemoryLayout<AudioDeviceID>.size),
             &id
         )
+    }
+
+    private func setDefaultOutputAndSystemDevice(_ devID: AudioDeviceID) {
+        setDefaultDevice(devID, selector: kAudioHardwarePropertyDefaultOutputDevice)
+        setDefaultDevice(devID, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
     }
 
     private func getDeviceVolume(_ devID: AudioDeviceID) -> Float32? {
@@ -195,28 +326,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func ensureBlackHoleUnity() {
-        guard let bhDev = outputDevice(named: blackHoleName) else { return }
-        for scope in [kAudioDevicePropertyScopeOutput, kAudioDevicePropertyScopeInput] {
+    private func getDeviceVolumeRangeDb(_ devID: AudioDeviceID) -> (min: Float32, max: Float32)? {
+        for ch: UInt32 in [0, 1] {
             var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyVolumeScalar,
-                mScope: scope,
-                mElement: kAudioObjectPropertyElementMain
+                mSelector: kAudioDevicePropertyVolumeRangeDecibels,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: ch
             )
-            if AudioObjectHasProperty(bhDev.id, &addr) {
-                var one: Float32 = 1.0
-                AudioObjectSetPropertyData(bhDev.id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &one)
+            guard AudioObjectHasProperty(devID, &addr) else { continue }
+            var rng = AudioValueRange()
+            var size = UInt32(MemoryLayout<AudioValueRange>.size)
+            if AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &rng) == noErr {
+                return (Float32(rng.mMinimum), Float32(rng.mMaximum))
             }
-            setDeviceVolume(bhDev.id, 1.0, scope: scope)
+        }
+        return nil
+    }
+
+    private func getDeviceVolumeDb(_ devID: AudioDeviceID) -> Float32? {
+        for ch: UInt32 in [0, 1] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeDecibels,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: ch
+            )
+            guard AudioObjectHasProperty(devID, &addr) else { continue }
+            var db: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &db) == noErr {
+                return db
+            }
+        }
+        return nil
+    }
+
+    private func setDeviceVolumeDb(_ devID: AudioDeviceID, _ db: Float32) -> Bool {
+        var setAny = false
+        for ch: UInt32 in 0...2 {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeDecibels,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: ch
+            )
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(devID, &addr),
+               AudioObjectIsPropertySettable(devID, &addr, &settable) == noErr,
+               settable.boolValue {
+                var val = db
+                if AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &val) == noErr {
+                    setAny = true
+                }
+            }
+        }
+        return setAny
+    }
+
+    private func getDeviceMute(_ devID: AudioDeviceID) -> Bool {
+        for ch: UInt32 in [0, 1] {
+            if let v = getUInt32Property(devID, kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, ch) {
+                return v != 0
+            }
+        }
+        return false
+    }
+
+    private func setDeviceMute(_ devID: AudioDeviceID, _ muted: Bool, scope: AudioObjectPropertyScope = kAudioDevicePropertyScopeOutput) {
+        let val: UInt32 = muted ? 1 : 0
+        for ch: UInt32 in 0...2 {
+            _ = setUInt32Property(devID, kAudioDevicePropertyMute, val, scope, ch)
         }
     }
 
-    private func outputDevice(named name: String) -> AudioOutDevice? {
-        listOutputDevices().first { $0.name == name }
-    }
-
-    private func hasOutputDevice(named name: String) -> Bool {
-        outputDevice(named: name) != nil
+    private func ensureBlackHoleUnity() {
+        guard let bhDev = outputDevice(named: blackHoleName) else { return }
+        for scope in [kAudioDevicePropertyScopeOutput, kAudioDevicePropertyScopeInput] {
+            setDeviceMute(bhDev.id, false, scope: scope)
+            setDeviceVolume(bhDev.id, 1.0, scope: scope)
+        }
     }
 
     private func installCoreAudioListeners() {
@@ -235,6 +421,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let delegate = Unmanaged<AppDelegate>.fromOpaque(clientData).takeUnretainedValue()
                 DispatchQueue.main.async {
                     delegate.handleDefaultOutputChanged()
+                }
+                return noErr
+            },
+            selfPtr
+        )
+
+        var defaultSysOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListener(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultSysOutAddr,
+            { _, _, _, clientData in
+                guard let clientData else { return noErr }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(clientData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    delegate.handleDefaultSystemOutputChanged()
                 }
                 return noErr
             },
@@ -261,37 +466,166 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    private func refreshBuiltInDataSourceListener(_ builtInID: AudioDeviceID?) {
+        if monitoredBuiltInID == builtInID { return }
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if let oldID = monitoredBuiltInID {
+            AudioObjectRemovePropertyListener(oldID, &addr, Self.builtInDataSourceListener, selfPtr)
+        }
+        monitoredBuiltInID = builtInID
+        if let newID = builtInID, AudioObjectHasProperty(newID, &addr) {
+            AudioObjectAddPropertyListener(newID, &addr, Self.builtInDataSourceListener, selfPtr)
+        }
+    }
+
+    // MARK: - Alert Volume Management
+
+    private func runOsascript(_ script: String) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func tameAlertVolumeIfNeeded() {
+        guard UserDefaults.standard.bool(forKey: tameAlertVolumeKey) else { return }
+        alertQueue.async {
+            guard UserDefaults.standard.bool(forKey: self.tameAlertVolumeKey),
+                  UserDefaults.standard.bool(forKey: self.eqManagedVolumeKey),
+                  !UserDefaults.standard.bool(forKey: self.didTameAlertVolumeKey),
+                  let raw = self.runOsascript("alert volume of (get volume settings)"),
+                  let cur = Int(raw), cur > 25
+            else { return }
+            UserDefaults.standard.set(cur, forKey: self.savedAlertVolumeKey)
+            UserDefaults.standard.set(true, forKey: self.didTameAlertVolumeKey)
+            _ = self.runOsascript("set volume alert volume 20")
+        }
+    }
+
+    private func restoreAlertVolumeIfNeeded(sync: Bool = false) {
+        let work = {
+            guard UserDefaults.standard.bool(forKey: self.didTameAlertVolumeKey) else { return }
+            let saved = max(1, min(100, UserDefaults.standard.integer(forKey: self.savedAlertVolumeKey)))
+            UserDefaults.standard.set(false, forKey: self.didTameAlertVolumeKey)
+            _ = self.runOsascript("set volume alert volume \(saved)")
+        }
+        if sync {
+            alertQueue.sync(execute: work)
+        } else {
+            alertQueue.async(execute: work)
+        }
+    }
+
     // MARK: - Volume Handoff
+
+    private func desiredHardwareCeilingDb() -> Float32 {
+        UserDefaults.standard.bool(forKey: safeCeilingKey) ? -15.0 : 0.0
+    }
+
+    private func cacheSpeakerStateIfNeeded(_ ctx: HeadphoneContext) {
+        guard !eqActiveState, ctx.isUnifiedBuiltIn, !ctx.headphonesConnected, let dev = ctx.builtInDevice else { return }
+        if let vol = getDeviceVolume(dev.id) {
+            UserDefaults.standard.set(Float(vol), forKey: lastSpeakerVolumeKey)
+            UserDefaults.standard.set(getDeviceMute(dev.id), forKey: lastSpeakerMutedKey)
+        }
+    }
+
+    private func applyHardwareCeiling(_ hpDev: AudioOutDevice) {
+        let ceilingDb = desiredHardwareCeilingDb()
+        setDeviceMute(hpDev.id, false)
+        if !setDeviceVolumeDb(hpDev.id, ceilingDb) {
+            setDeviceVolume(hpDev.id, ceilingDb < -1.0 ? 0.75 : 1.0)
+        }
+    }
 
     private func engageEQVolumeHandoff() {
         ensureBlackHoleUnity()
-        guard let hpDev = outputDevice(named: headphonesName),
+        let ctx = resolveHeadphoneContext()
+        guard let hpDev = ctx.targetDevice,
               let proxyDev = outputDevice(named: proxyDeviceName),
               let hpVol = getDeviceVolume(hpDev.id)
         else { return }
 
-        if !eqActiveState || hpVol < 0.98 {
-            // Match External Headphones' current volume on the proxy slider,
-            // then unlock External Headphones to 100% (unity) so the proxy has full 0-100% range.
-            let targetProxyVol = max(Float32(0.05), min(Float32(1.0), hpVol))
+        let ceilingDb = desiredHardwareCeilingDb()
+        if !eqActiveState {
+            let hpMuted = getDeviceMute(hpDev.id)
+            let targetProxyVol: Float32
+            if let hpDb = getDeviceVolumeDb(hpDev.id),
+               let proxyRange = getDeviceVolumeRangeDb(proxyDev.id),
+               proxyRange.max > proxyRange.min {
+                let neededProxyDb = hpDb - ceilingDb
+                let norm = (neededProxyDb - proxyRange.min) / (proxyRange.max - proxyRange.min)
+                targetProxyVol = max(Float32(0.05), min(Float32(1.0), norm))
+            } else {
+                targetProxyVol = max(Float32(0.05), min(Float32(1.0), hpVol))
+            }
             UserDefaults.standard.set(Float(targetProxyVol), forKey: lastSafeVolumeKey)
             setDeviceVolume(proxyDev.id, targetProxyVol)
-            setDeviceVolume(hpDev.id, 1.0)
+            setDeviceMute(proxyDev.id, hpMuted)
+            applyHardwareCeiling(hpDev)
+        } else {
+            applyHardwareCeiling(hpDev)
         }
+
         eqActiveState = true
         UserDefaults.standard.set(true, forKey: eqManagedVolumeKey)
+        tameAlertVolumeIfNeeded()
     }
 
-    private func restoreHeadphoneVolumeIfNeeded() {
-        guard eqActiveState else { return }
-        let proxyVol = outputDevice(named: proxyDeviceName).flatMap { getDeviceVolume($0.id) }
-        let safeVol = proxyVol ?? Float32(UserDefaults.standard.float(forKey: lastSafeVolumeKey))
-        if let hpDev = outputDevice(named: headphonesName) {
-            setDeviceVolume(hpDev.id, safeVol)
+    private func restoreHeadphoneVolumeIfNeeded(unplugged: Bool) {
+        guard eqActiveState else {
+            restoreAlertVolumeIfNeeded(sync: false)
+            return
         }
+
+        let ctx = resolveHeadphoneContext()
+        let proxyDev = outputDevice(named: proxyDeviceName)
+        let proxyVol = proxyDev.flatMap { getDeviceVolume($0.id) }
+        let proxyMuted = proxyDev.map { getDeviceMute($0.id) } ?? false
+        let safeVol = proxyVol ?? Float32(UserDefaults.standard.float(forKey: lastSafeVolumeKey))
+
+        if let hpDev = ctx.targetDevice {
+            if unplugged && ctx.isUnifiedBuiltIn && !ctx.headphonesConnected {
+                // On Hackintosh/unified Built-in Output, AppleHDA switches back to Internal Speakers.
+                // Restore cached speaker volume (or safeVol if hardware remained near the EQ ceiling).
+                if UserDefaults.standard.object(forKey: lastSpeakerVolumeKey) != nil {
+                    let spkVol = Float32(UserDefaults.standard.float(forKey: lastSpeakerVolumeKey))
+                    let spkMuted = UserDefaults.standard.bool(forKey: lastSpeakerMutedKey)
+                    setDeviceVolume(hpDev.id, spkVol)
+                    setDeviceMute(hpDev.id, spkMuted)
+                } else if let curVol = getDeviceVolume(hpDev.id), curVol >= 0.70 {
+                    setDeviceVolume(hpDev.id, safeVol)
+                    setDeviceMute(hpDev.id, proxyMuted)
+                }
+            } else {
+                if let proxyDev, let proxyDb = getDeviceVolumeDb(proxyDev.id) {
+                    let targetDb = proxyDb + desiredHardwareCeilingDb()
+                    if !setDeviceVolumeDb(hpDev.id, targetDb) {
+                        setDeviceVolume(hpDev.id, safeVol)
+                    }
+                } else {
+                    setDeviceVolume(hpDev.id, safeVol)
+                }
+                setDeviceMute(hpDev.id, proxyMuted)
+            }
+        }
+
         UserDefaults.standard.set(Float(safeVol), forKey: lastSafeVolumeKey)
         eqActiveState = false
         UserDefaults.standard.set(false, forKey: eqManagedVolumeKey)
+        restoreAlertVolumeIfNeeded(sync: false)
     }
 
     // MARK: - DSP & Device State
@@ -328,11 +662,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "harman"
     }
 
-    private func handleDeviceListChanged() {
-        let headphonesNow = hasOutputDevice(named: headphonesName)
-        let pluggedIn = !headphonesWerePresent && headphonesNow
-        let unplugged = headphonesWerePresent && !headphonesNow
-        headphonesWerePresent = headphonesNow
+    private func processHeadphoneTransition(from wasPresent: Bool, to ctx: HeadphoneContext) {
+        let pluggedIn = !wasPresent && ctx.headphonesConnected
+        let unplugged = wasPresent && !ctx.headphonesConnected
+        headphonesWerePresent = ctx.headphonesConnected
 
         if pluggedIn {
             if UserDefaults.standard.bool(forKey: autoEnableKey) {
@@ -340,50 +673,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 isUpdatingInternally = true
                 runIemEq("on") {
                     self.isUpdatingInternally = false
+                    if self.currentDefaultOutputDevice()?.name == self.proxyDeviceName,
+                       let proxyDev = self.outputDevice(named: self.proxyDeviceName) {
+                        self.setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+                    }
                 }
             } else {
-                // If headphones were previously unplugged while EQ had set hardware vol to 100%,
-                // restore safe volume before raw playback happens.
-                restoreHeadphoneVolumeIfNeeded()
+                restoreHeadphoneVolumeIfNeeded(unplugged: false)
             }
         } else if unplugged {
             if let proxyDev = outputDevice(named: proxyDeviceName), let pv = getDeviceVolume(proxyDev.id) {
                 UserDefaults.standard.set(Float(pv), forKey: lastSafeVolumeKey)
             }
-            syncDSPWithCurrentOutput()
-        }
-    }
-
-    private func handleDefaultOutputChanged() {
-        if !isUpdatingInternally {
-            syncDSPWithCurrentOutput()
+            syncDSPWithCurrentOutput(unplugged: true)
+        } else {
+            cacheSpeakerStateIfNeeded(ctx)
         }
         updateStatusIcon()
     }
 
-    private func syncDSPWithCurrentOutput() {
-        let currentName = currentDefaultOutputDevice()?.name ?? ""
-        let headphonesConnected = hasOutputDevice(named: headphonesName)
+    private func handleDeviceListChanged() {
+        let ctx = resolveHeadphoneContext()
+        refreshBuiltInDataSourceListener(ctx.builtInDevice?.id)
+        processHeadphoneTransition(from: headphonesWerePresent, to: ctx)
+    }
+
+    private func handleBuiltInDataSourceChanged() {
+        let ctx = resolveHeadphoneContext()
+        processHeadphoneTransition(from: headphonesWerePresent, to: ctx)
+    }
+
+    private func handleDefaultOutputChanged() {
+        if !isUpdatingInternally {
+            syncDSPWithCurrentOutput(unplugged: false)
+        }
+        updateStatusIcon()
+    }
+
+    private func handleDefaultSystemOutputChanged() {
+        guard !isUpdatingInternally else { return }
+        if currentDefaultOutputDevice()?.name == proxyDeviceName,
+           let proxyDev = outputDevice(named: proxyDeviceName),
+           currentDefaultSystemOutputDevice()?.id != proxyDev.id {
+            // Keep macOS alert sounds routed through ProxyAudioDevice so they never hit 100%-gain hardware directly.
+            setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+        }
+    }
+
+    private func syncDSPWithCurrentOutput(unplugged: Bool = false) {
+        let currentOut = currentDefaultOutputDevice()
+        let currentName = currentOut?.name ?? ""
+        let ctx = resolveHeadphoneContext()
 
         if currentName == proxyDeviceName {
-            if !headphonesConnected {
-                if let fallback = outputDevice(named: "MacBook Pro Speakers") {
-                    setDefaultOutputDevice(fallback.id)
+            if !ctx.headphonesConnected {
+                restoreHeadphoneVolumeIfNeeded(unplugged: unplugged)
+                if let fallback = ctx.fallbackDevice {
+                    setDefaultOutputAndSystemDevice(fallback.id)
                 }
                 if isCamillaRunning() {
                     stopCamillaOnly()
                 }
             } else {
+                if let proxyDev = outputDevice(named: proxyDeviceName),
+                   currentDefaultSystemOutputDevice()?.id != proxyDev.id {
+                    setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+                }
                 engageEQVolumeHandoff()
                 if !isCamillaRunning() {
                     isUpdatingInternally = true
                     runIemEq("on") {
                         self.isUpdatingInternally = false
+                        if self.currentDefaultOutputDevice()?.name == self.proxyDeviceName,
+                           let proxyDev = self.outputDevice(named: self.proxyDeviceName) {
+                            self.setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+                        }
                     }
                 }
             }
         } else {
-            restoreHeadphoneVolumeIfNeeded()
+            if currentDefaultSystemOutputDevice()?.name == proxyDeviceName,
+               let directID = currentOut?.id ?? ctx.fallbackDevice?.id {
+                setDefaultDevice(directID, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+            }
+            restoreHeadphoneVolumeIfNeeded(unplugged: unplugged)
             if isCamillaRunning() {
                 stopCamillaOnly()
             }
@@ -439,17 +812,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let devices = listOutputDevices()
         let current = currentDefaultOutputDevice()
+        let ctx = resolveHeadphoneContext()
         let activePreset = currentPresetKey()
-        let headphonesConnected = devices.contains { $0.name == headphonesName }
         let eqActive = (current?.name == proxyDeviceName) && isCamillaRunning()
 
-        let header = NSMenuItem(
-            title: eqActive
-                ? "IEM EQ: Active (\(activePreset.uppercased()))"
-                : "Output: \(current?.name ?? "None")",
-            action: nil,
-            keyEquivalent: ""
-        )
+        let statusText: String
+        if eqActive {
+            statusText = "IEM EQ: Active (\(activePreset.uppercased()))"
+        } else if let cur = current {
+            if cur.name == builtInOutputName {
+                statusText = "Output: \(cur.name) (\(ctx.headphonesConnected ? "Headphones" : "Speakers"))"
+            } else {
+                statusText = "Output: \(cur.name)"
+            }
+        } else {
+            statusText = "Output: None"
+        }
+        let header = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
@@ -467,12 +846,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.representedObject = preset.key
             item.toolTip = preset.subtitle
             item.state = (eqActive && activePreset == preset.key) ? .on : .off
-            item.isEnabled = headphonesConnected
+            item.isEnabled = ctx.headphonesConnected
             menu.addItem(item)
         }
 
-        if !headphonesConnected {
-            let note = NSMenuItem(title: "   (Plug in External Headphones to enable EQ)", action: nil, keyEquivalent: "")
+        if !ctx.headphonesConnected {
+            let note = NSMenuItem(title: "   (Plug in Headphones to enable EQ)", action: nil, keyEquivalent: "")
             note.isEnabled = false
             menu.addItem(note)
         }
@@ -483,11 +862,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         outHeader.isEnabled = false
         menu.addItem(outHeader)
 
-        for dev in devices where dev.name != "BlackHole 2ch" {
-            if dev.name == proxyDeviceName && !headphonesConnected {
+        for dev in devices where dev.name != blackHoleName {
+            if dev.name == proxyDeviceName && !ctx.headphonesConnected {
                 continue
             }
-            let title = dev.name == headphonesName ? "\(dev.name) (Raw / Bypass EQ)" : dev.name
+            let title: String
+            if dev.id == ctx.targetDevice?.id && ctx.headphonesConnected {
+                title = "\(dev.name) (Raw / Bypass EQ)"
+            } else if dev.name == builtInOutputName {
+                title = "\(dev.name) (Speakers)"
+            } else {
+                title = dev.name
+            }
             let item = NSMenuItem(
                 title: title,
                 action: #selector(selectOutputDevice(_:)),
@@ -508,6 +894,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoItem.state = UserDefaults.standard.bool(forKey: autoEnableKey) ? .on : .off
         menu.addItem(autoItem)
 
+        let alertItem = NSMenuItem(
+            title: "Lower Alert Volume while EQ active",
+            action: #selector(toggleTameAlertVolume(_:)),
+            keyEquivalent: ""
+        )
+        alertItem.state = UserDefaults.standard.bool(forKey: tameAlertVolumeKey) ? .on : .off
+        menu.addItem(alertItem)
+
+        let ceilingItem = NSMenuItem(
+            title: "IEM Safe Gain Ceiling (-15 dB)",
+            action: #selector(toggleSafeCeiling(_:)),
+            keyEquivalent: ""
+        )
+        ceilingItem.toolTip = "Limits physical headphone amp gain to -15 dB for finer volume steps and less hiss"
+        ceilingItem.state = UserDefaults.standard.bool(forKey: safeCeilingKey) ? .on : .off
+        menu.addItem(ceilingItem)
+
+        if ctx.isUnifiedBuiltIn {
+            let jackItem = NSMenuItem(
+                title: "Ignore Jack Detection (Built-in Output)",
+                action: #selector(toggleIgnoreJackSense(_:)),
+                keyEquivalent: ""
+            )
+            jackItem.state = UserDefaults.standard.bool(forKey: ignoreJackSenseKey) ? .on : .off
+            menu.addItem(jackItem)
+        }
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit IEM EQ", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
@@ -518,6 +931,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isUpdatingInternally = true
         runIemEq(key) {
             self.isUpdatingInternally = false
+            if let proxyDev = self.outputDevice(named: self.proxyDeviceName) {
+                self.setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+            }
         }
     }
 
@@ -528,16 +944,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if targetName == proxyDeviceName {
             engageEQVolumeHandoff()
         } else {
-            restoreHeadphoneVolumeIfNeeded()
+            restoreHeadphoneVolumeIfNeeded(unplugged: false)
         }
-        setDefaultOutputDevice(devID)
-        syncDSPWithCurrentOutput()
+        setDefaultOutputAndSystemDevice(devID)
+        syncDSPWithCurrentOutput(unplugged: false)
         updateStatusIcon()
     }
 
     @objc private func toggleAutoEnable(_ sender: NSMenuItem) {
         let next = !UserDefaults.standard.bool(forKey: autoEnableKey)
         UserDefaults.standard.set(next, forKey: autoEnableKey)
+    }
+
+    @objc private func toggleTameAlertVolume(_ sender: NSMenuItem) {
+        let next = !UserDefaults.standard.bool(forKey: tameAlertVolumeKey)
+        UserDefaults.standard.set(next, forKey: tameAlertVolumeKey)
+        if eqActiveState {
+            if next {
+                tameAlertVolumeIfNeeded()
+            } else {
+                restoreAlertVolumeIfNeeded(sync: false)
+            }
+        }
+    }
+
+    @objc private func toggleSafeCeiling(_ sender: NSMenuItem) {
+        let next = !UserDefaults.standard.bool(forKey: safeCeilingKey)
+        UserDefaults.standard.set(next, forKey: safeCeilingKey)
+        if eqActiveState, let hpDev = resolveHeadphoneContext().targetDevice {
+            applyHardwareCeiling(hpDev)
+        }
+    }
+
+    @objc private func toggleIgnoreJackSense(_ sender: NSMenuItem) {
+        let next = !UserDefaults.standard.bool(forKey: ignoreJackSenseKey)
+        UserDefaults.standard.set(next, forKey: ignoreJackSenseKey)
+        let ctx = resolveHeadphoneContext()
+        processHeadphoneTransition(from: headphonesWerePresent, to: ctx)
     }
 }
 

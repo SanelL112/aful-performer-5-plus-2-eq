@@ -10,8 +10,61 @@ SERVICE="gui/$(id -u)/com.aful.iem-eq"
 VIRTUAL_DEV="AFUL Performer 5+2 EQ"
 HEADPHONES_DEV="External Headphones"
 SPEAKERS_DEV="MacBook Pro Speakers"
+BUILTIN_DEV="Built-in Output"
 
-SWITCH_AUDIO="$(command -v SwitchAudioSource || echo /opt/homebrew/bin/SwitchAudioSource)"
+if command -v SwitchAudioSource >/dev/null 2>&1; then
+    SWITCH_AUDIO="$(command -v SwitchAudioSource)"
+elif [[ -x /opt/homebrew/bin/SwitchAudioSource ]]; then
+    SWITCH_AUDIO="/opt/homebrew/bin/SwitchAudioSource"
+else
+    SWITCH_AUDIO="/usr/local/bin/SwitchAudioSource"
+fi
+
+detect_playback_device() {
+    local devs
+    devs="$("$SWITCH_AUDIO" -a -t output)"
+    if printf '%s\n' "$devs" | grep -Fxq "$HEADPHONES_DEV"; then
+        echo "$HEADPHONES_DEV"
+    elif printf '%s\n' "$devs" | grep -Fxq "$BUILTIN_DEV"; then
+        echo "$BUILTIN_DEV"
+    else
+        echo "$HEADPHONES_DEV"
+    fi
+}
+
+detect_direct_device() {
+    local devs
+    devs="$("$SWITCH_AUDIO" -a -t output)"
+    if printf '%s\n' "$devs" | grep -Fxq "$HEADPHONES_DEV"; then
+        echo "$HEADPHONES_DEV"
+    elif printf '%s\n' "$devs" | grep -Fxq "$SPEAKERS_DEV"; then
+        echo "$SPEAKERS_DEV"
+    elif printf '%s\n' "$devs" | grep -Fxq "$BUILTIN_DEV"; then
+        echo "$BUILTIN_DEV"
+    else
+        printf '%s\n' "$devs" | grep -Fxv "$VIRTUAL_DEV" | grep -Fxv "BlackHole 2ch" | head -n 1
+    fi
+}
+
+sync_active_playback_device() {
+    local target_dev
+    target_dev="$(detect_playback_device)"
+    python3 - "$ACTIVE_CFG" "$target_dev" <<'PY'
+import pathlib, re, sys
+
+cfg_path = pathlib.Path(sys.argv[1])
+target = sys.argv[2]
+text = cfg_path.read_text(encoding="utf-8")
+updated = re.sub(
+    r"(playback:\n(?:\s+.*\n)*?\s+device:\s*)\"[^\"]*\"",
+    rf'\1"{target}"',
+    text,
+    count=1,
+)
+if updated != text:
+    cfg_path.write_text(updated, encoding="utf-8")
+PY
+}
 
 preset_label() {
     case "$1" in
@@ -42,7 +95,7 @@ Presets:
 Controls:
   status    Show active preset, CamillaDSP state, and output device
   on        Enable CamillaDSP EQ (routes output via AFUL Performer 5+2 EQ)
-  off       Bypass EQ (routes output directly to External Headphones)
+  off       Bypass EQ (routes output directly to headphones/speakers)
   toggle    Toggle EQ on/off
   echo      Print raw commands for scripting/keybinds
 EOF
@@ -90,6 +143,7 @@ start_dsp() {
         cp "$PRESETS_DIR/harman.yml" "$ACTIVE_CFG"
         echo "harman" > "$STATE_FILE"
     fi
+    sync_active_playback_device
     if is_running && ws_reload; then
         return 0
     fi
@@ -108,16 +162,20 @@ stop_dsp() {
 }
 
 set_output_virtual() {
-    if [[ "$("$SWITCH_AUDIO" -c)" != "$VIRTUAL_DEV" ]]; then
-        "$SWITCH_AUDIO" -s "$VIRTUAL_DEV" >/dev/null
+    if [[ "$("$SWITCH_AUDIO" -c -t output)" != "$VIRTUAL_DEV" ]]; then
+        "$SWITCH_AUDIO" -t output -s "$VIRTUAL_DEV" >/dev/null
+    fi
+    if [[ "$("$SWITCH_AUDIO" -c -t system)" != "$VIRTUAL_DEV" ]]; then
+        "$SWITCH_AUDIO" -t system -s "$VIRTUAL_DEV" >/dev/null
     fi
 }
 
 set_output_direct() {
-    if "$SWITCH_AUDIO" -a -t output | grep -Fxq "$HEADPHONES_DEV"; then
-        "$SWITCH_AUDIO" -s "$HEADPHONES_DEV" >/dev/null
-    else
-        "$SWITCH_AUDIO" -s "$SPEAKERS_DEV" >/dev/null
+    local direct_dev
+    direct_dev="$(detect_direct_device)"
+    if [[ -n "$direct_dev" ]]; then
+        "$SWITCH_AUDIO" -t output -s "$direct_dev" >/dev/null
+        "$SWITCH_AUDIO" -t system -s "$direct_dev" >/dev/null
     fi
 }
 
@@ -130,7 +188,7 @@ case "$cmd" in
         echo "$cmd" > "$STATE_FILE"
         start_dsp
         set_output_virtual
-        echo "Switched EQ preset -> $label (output: $VIRTUAL_DEV -> BlackHole 2ch -> $HEADPHONES_DEV)"
+        echo "Switched EQ preset -> $label (output: $VIRTUAL_DEV -> BlackHole 2ch -> $(detect_playback_device))"
         ;;
     on)
         start_dsp
@@ -164,7 +222,8 @@ case "$cmd" in
         ;;
     status)
         active="$(cat "$STATE_FILE" 2>/dev/null || echo "none")"
-        current_out="$("$SWITCH_AUDIO" -c)"
+        current_out="$("$SWITCH_AUDIO" -c -t output)"
+        current_sys="$("$SWITCH_AUDIO" -c -t system)"
         if is_running; then
             dsp_state="running"
         else
@@ -173,6 +232,8 @@ case "$cmd" in
         echo "preset: ${active} ($(preset_label "$active" 2>/dev/null || echo unknown))"
         echo "camilladsp: $dsp_state"
         echo "output: $current_out"
+        echo "system output: $current_sys"
+        echo "playback target: $(detect_playback_device)"
         echo ""
         usage
         ;;
