@@ -162,11 +162,12 @@ stop_dsp() {
 }
 
 set_output_virtual() {
-    if [[ "$("$SWITCH_AUDIO" -c -t output)" != "$VIRTUAL_DEV" ]]; then
-        "$SWITCH_AUDIO" -t output -s "$VIRTUAL_DEV" >/dev/null
-    fi
+    # Switch system alerts to the proxy BEFORE output so they never hit 100% hardware.
     if [[ "$("$SWITCH_AUDIO" -c -t system)" != "$VIRTUAL_DEV" ]]; then
         "$SWITCH_AUDIO" -t system -s "$VIRTUAL_DEV" >/dev/null
+    fi
+    if [[ "$("$SWITCH_AUDIO" -c -t output)" != "$VIRTUAL_DEV" ]]; then
+        "$SWITCH_AUDIO" -t output -s "$VIRTUAL_DEV" >/dev/null
     fi
 }
 

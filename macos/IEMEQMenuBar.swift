@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let autoEnableKey = "autoEnableOnHeadphonesPlug"
     private let eqManagedVolumeKey = "eqManagedHeadphoneVolume"
+    private let pendingRestoreKey = "pendingHeadphoneVolumeRestore"
     private let lastSafeVolumeKey = "lastSafeHeadphoneVolume"
     private let tameAlertVolumeKey = "tameAlertVolumeWhenEQActive"
     private let didTameAlertVolumeKey = "didTameAlertVolume"
@@ -68,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.register(defaults: [
             autoEnableKey: true,
             eqManagedVolumeKey: false,
+            pendingRestoreKey: false,
             lastSafeVolumeKey: Float(0.25),
             tameAlertVolumeKey: true,
             didTameAlertVolumeKey: false,
@@ -550,42 +552,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func clampVolume(_ vol: Float32) -> Float32 {
+        guard vol.isFinite else { return 0.25 }
+        return max(Float32(0.05), min(Float32(1.0), vol))
+    }
+
     private func engageEQVolumeHandoff() {
-        ensureBlackHoleUnity()
         let ctx = resolveHeadphoneContext()
         guard let hpDev = ctx.targetDevice,
               let proxyDev = outputDevice(named: proxyDeviceName),
               let hpVol = getDeviceVolume(hpDev.id)
         else { return }
 
+        let pendingRestore = UserDefaults.standard.bool(forKey: pendingRestoreKey)
+        let managed = eqActiveState || pendingRestore
         let ceilingDb = desiredHardwareCeilingDb()
-        if !eqActiveState {
+        let proxyVol = getDeviceVolume(proxyDev.id)
+        let savedVol = Float32(UserDefaults.standard.float(forKey: lastSafeVolumeKey))
+        let belowCeiling: Bool
+        if let hpDb = getDeviceVolumeDb(hpDev.id) {
+            belowCeiling = hpDb < ceilingDb - 1.0
+        } else {
+            belowCeiling = ceilingDb >= -0.5 && hpVol < 0.98
+        }
+
+        if !managed {
             let hpMuted = getDeviceMute(hpDev.id)
             let targetProxyVol: Float32
             if let hpDb = getDeviceVolumeDb(hpDev.id),
-               let proxyRange = getDeviceVolumeRangeDb(proxyDev.id),
-               proxyRange.max > proxyRange.min {
-                let neededProxyDb = hpDb - ceilingDb
-                let norm = (neededProxyDb - proxyRange.min) / (proxyRange.max - proxyRange.min)
-                targetProxyVol = max(Float32(0.05), min(Float32(1.0), norm))
+               setDeviceVolumeDb(proxyDev.id, hpDb - ceilingDb),
+               let applied = getDeviceVolume(proxyDev.id) {
+                targetProxyVol = clampVolume(applied)
             } else {
-                targetProxyVol = max(Float32(0.05), min(Float32(1.0), hpVol))
+                targetProxyVol = clampVolume(hpVol)
+                setDeviceVolume(proxyDev.id, targetProxyVol)
             }
             UserDefaults.standard.set(Float(targetProxyVol), forKey: lastSafeVolumeKey)
-            setDeviceVolume(proxyDev.id, targetProxyVol)
             setDeviceMute(proxyDev.id, hpMuted)
-            applyHardwareCeiling(hpDev)
-        } else {
-            applyHardwareCeiling(hpDev)
+        } else if belowCeiling {
+            let targetProxyVol = clampVolume(hpVol)
+            UserDefaults.standard.set(Float(targetProxyVol), forKey: lastSafeVolumeKey)
+            setDeviceVolume(proxyDev.id, targetProxyVol)
+        } else if let pv = proxyVol, pv < 0.98 {
+            // Keep proxy slider where the user set it, and heal any poisoned lastSafeVolumeKey (e.g. 1.0).
+            UserDefaults.standard.set(Float(clampVolume(pv)), forKey: lastSafeVolumeKey)
+        } else if savedVol.isFinite && savedVol > 0.0 && savedVol < 0.98 {
+            // Pending restore after unplug/replug where External Headphones remembered the ceiling gain:
+            // never let that unlocked gain overwrite the user's last safe volume.
+            setDeviceVolume(proxyDev.id, clampVolume(savedVol))
         }
+
+        // Route macOS alerts through the EQ proxy BEFORE raising hardware gain to the ceiling.
+        if currentDefaultSystemOutputDevice()?.id != proxyDev.id {
+            setDefaultDevice(proxyDev.id, selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+        }
+        ensureBlackHoleUnity()
+        applyHardwareCeiling(hpDev)
 
         eqActiveState = true
         UserDefaults.standard.set(true, forKey: eqManagedVolumeKey)
+        UserDefaults.standard.set(false, forKey: pendingRestoreKey)
         tameAlertVolumeIfNeeded()
     }
 
     private func restoreHeadphoneVolumeIfNeeded(unplugged: Bool) {
-        guard eqActiveState else {
+        let pendingRestore = UserDefaults.standard.bool(forKey: pendingRestoreKey)
+        guard eqActiveState || pendingRestore else {
             restoreAlertVolumeIfNeeded(sync: false)
             return
         }
@@ -594,7 +626,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let proxyDev = outputDevice(named: proxyDeviceName)
         let proxyVol = proxyDev.flatMap { getDeviceVolume($0.id) }
         let proxyMuted = proxyDev.map { getDeviceMute($0.id) } ?? false
-        let safeVol = proxyVol ?? Float32(UserDefaults.standard.float(forKey: lastSafeVolumeKey))
+        let savedVol = Float32(UserDefaults.standard.float(forKey: lastSafeVolumeKey))
+        let safeVol: Float32
+        if let pv = proxyVol, pv < 0.98 || !savedVol.isFinite || savedVol <= 0.0 || savedVol >= 0.98 {
+            safeVol = clampVolume(pv)
+        } else {
+            safeVol = clampVolume(savedVol)
+        }
+        UserDefaults.standard.set(Float(safeVol), forKey: lastSafeVolumeKey)
 
         if let hpDev = ctx.targetDevice {
             if unplugged && ctx.isUnifiedBuiltIn && !ctx.headphonesConnected {
@@ -620,11 +659,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 setDeviceMute(hpDev.id, proxyMuted)
             }
+            eqActiveState = false
+            UserDefaults.standard.set(false, forKey: eqManagedVolumeKey)
+            UserDefaults.standard.set(false, forKey: pendingRestoreKey)
+        } else {
+            // Headphones are currently unplugged, so CoreAudio still remembers the unlocked ceiling volume.
+            // Keep the pending flag so replugging cannot poison lastSafeVolumeKey with 1.0.
+            eqActiveState = true
+            UserDefaults.standard.set(true, forKey: eqManagedVolumeKey)
+            UserDefaults.standard.set(true, forKey: pendingRestoreKey)
         }
 
-        UserDefaults.standard.set(Float(safeVol), forKey: lastSafeVolumeKey)
-        eqActiveState = false
-        UserDefaults.standard.set(false, forKey: eqManagedVolumeKey)
         restoreAlertVolumeIfNeeded(sync: false)
     }
 
@@ -682,8 +727,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 restoreHeadphoneVolumeIfNeeded(unplugged: false)
             }
         } else if unplugged {
-            if let proxyDev = outputDevice(named: proxyDeviceName), let pv = getDeviceVolume(proxyDev.id) {
-                UserDefaults.standard.set(Float(pv), forKey: lastSafeVolumeKey)
+            if let proxyDev = outputDevice(named: proxyDeviceName), let pv = getDeviceVolume(proxyDev.id), pv < 0.98 {
+                UserDefaults.standard.set(Float(clampVolume(pv)), forKey: lastSafeVolumeKey)
             }
             syncDSPWithCurrentOutput(unplugged: true)
         } else {
